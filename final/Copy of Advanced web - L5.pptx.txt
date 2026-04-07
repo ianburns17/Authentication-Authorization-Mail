@@ -1,0 +1,3328 @@
+Lesson #5
+User Model, Authentication & Authorization
+
+Users (1)
+Let's switch our focus to dealing with users. We want to add users to our database as well as deal with their access privileges.
+
+The process is the same as what we have done already, so I will
+not be writing too many comments unless necessary
+
+We will create a new users table, create the user mode, and then create our endpoint.  Let's Go.
+
+
+
+NOTE:  Create a new branch named user-model
+
+Perform a migration for users
+
+   $ make db/migrations/new name=create_users_table
+Users (2)
+
+Write the sql to create the users table. Note that no 2 users can have the same email address (unique). We use bytea(array) to store the hash of the password, not the actual password.
+
+-- Filename: migrations/000002_create_users_table.up.sql
+CREATE TABLE IF NOT EXISTS users (
+    id bigserial PRIMARY KEY,
+    created_at timestamp(0) WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    username text NOT NULL,
+    email citext UNIQUE NOT NULL,
+    password_hash bytea NOT NULL,
+    activated bool NOT NULL,
+    version integer NOT NULL DEFAULT 1
+);
+
+Users (3)
+
+Write the sql to remove the users table
+
+-- Filename: migrations/000002_create_users_table.down.sql
+DROP TABLE IF EXISTS users;
+
+
+Users (4)
+
+Perform the migration
+   
+    $ make db/migrations/up
+
+   
+Perform Migration
+
+Let's now set up the user model
+
+    $ touch internal/data/users.go
+
+We need to install a bcrypt package to hash the user passwords
+
+    $ go get golang.org/x/crypto/bcrypt@latest
+Users (5)
+
+Users (6)
+// Filename: internal/data/users.go
+package data
+
+import (
+   "errors"
+   "time"
+
+   "github.com/lewisdalwin/craboo/internal/validator"
+
+   "golang.org/x/crypto/bcrypt"
+)
+
+type User struct {
+    ID         int64		     `json:"id"`
+    CreatedAt  time.Time   `json:"created_at"`
+    Username   string      `json:"username"`
+    Email      string      `json:"email"`
+
+ // Cont'd on next slide
+
+Users (7)
+// Filename: internal/data/users.go
+. . .
+    Password   password   `json:"-"`
+    Activated  bool       `json:"activated"`
+    Version     int        `json:"-"`  
+}
+
+// define the password type (the plaintext + hashed password) 
+// lowercase because we do not want it to be public
+type password struct {
+    plaintext *string
+    hash      []byte
+}  
+
+// The Set() method computes the hash of the password
+func (p *password) Set(plaintextPassword string) error {
+    hash, err := bcrypt.GenerateFromPassword([]byte(plaintextPassword), 12)
+
+// Cont'd on next slide
+
+Users (8)
+// Filename: internal/data/users.go
+. . .
+
+   if err != nil {
+       return err
+  }
+  p.plaintext = &plaintextPassword
+  p.hash = hash
+
+  return nil
+}
+
+// Compare the client-provided plaintext password with saved-hashed version
+func (p *password) Matches(plaintextPassword string) (bool, error) {
+    err := bcrypt.CompareHashAndPassword(p.hash, []byte(plaintextPassword))
+
+
+// Cont'd on next slide
+
+Users (9)
+// Filename: internal/data/users.go
+. . .
+
+    if err != nil {
+        switch {
+            case errors.Is(err, bcrypt.ErrMismatchedHashAndPassword):
+                return false, nil
+            default:
+                return false, err
+       }
+  }
+
+  return true, nil                    // password is correct
+}
+
+Next we will add the validation checks similar to what we did for comments. 
+Users (10)
+
+Users (11)
+// Filename: internal/data/users.go
+. . .
+// Validate the email address
+// We will implement validator.Matches() later
+func ValidateEmail(v *validator.Validator, email string) {
+    v.Check(email != "", "email", "must be provided")
+    v.Check(validator.Matches(email, validator.EmailRX), "email", "must
+                              be a valid email address")
+}
+
+// Check that a valid password is provided
+func ValidatePasswordPlaintext(v *validator.Validator, password string) {
+    v.Check(password != "", "password", "must be provided")
+    v.Check(len(password) >= 8, "password", "must be at least 8 bytes long")
+    v.Check(len(password) <= 72, "password", "must not be more than 72
+                                              bytes long")
+}
+
+// Cont'd on next slide
+
+Users (12)
+// Filename: internal/data/users.go
+. . .
+// Validate a user
+func ValidateUser(v *validator.Validator, user *User) {
+    v.Check(user.Username != "", "username", "must be provided")
+    v.Check(len(user.Username) <= 200, "username", "must not be more than 200
+                                                    bytes long")
+    // validate email for user
+    ValidateEmail(v, user.Email)
+    // validate the plain text password
+    if user.Password.plaintext != nil {
+        ValidatePasswordPlaintext(v, *user.Password.plaintext)
+    }
+    // check if we messed up in our codebase
+    if user.Password.hash == nil {
+        panic("missing password hash for user")
+    }
+
+}
+
+Next we will create the UserModel so that we perform database operations.  Let's head back to internal/data/users.go and start creating our model. We will add this under the validation code that we completed earlier.
+
+Users (13)
+
+Users (14)
+// Filename: internal/data/users.go
+. . .
+import (
+    "context"
+    "database/sql"
+    . . . 
+)
+
+// Specify a custom duplicate email error message
+var ErrDuplicateEmail = errors.New("duplicate email")
+
+// Setup the struct
+type UserModel struct {
+    DB *sql.DB
+}
+// Insert a new user into the database
+func (u UserModel) Insert(user *User) error {
+
+// Cont'd on next slide
+
+Users (15)
+// Filename: internal/data/users.go
+. . .
+  query := `
+            INSERT INTO users (username, email, password_hash, activated) 
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, created_at, version
+           `
+  args := []any{user.Username, user.Email, user.Password.hash, user.Activated}
+  
+  ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+  defer cancel()
+  // if an email address already exists we will get a pq error message
+  err := c.DB.QueryRowContext(ctx, query, args...)
+                             .Scan(&user.ID, &user.CreatedAt, &user.Version)
+  if err != nil {
+     switch {
+
+
+// Cont'd on next slide
+
+Users (16)
+// Filename: internal/data/users.go
+. . .
+  if err != nil {
+     switch {
+        case err.Error() == `pq: duplicate key value violates unique 
+                             constraint "users_email_key"`:
+            return ErrDuplicateEmail
+        default:
+            return err
+    }
+ }
+ 
+ return nil
+}
+
+// Get a user from the database based on their email provided
+func (u UserModel) GetByEmail(email string) (*User, error) {
+
+// Cont'd on next slide
+
+Users (17)
+// Filename: internal/data/users.go
+. . .
+// Get a user from the database based on their email provided
+func (u UserModel) GetByEmail(email string) (*User, error) {
+   query := `
+       SELECT id, created_at, username, email, password_hash, activated, version
+       FROM users
+       WHERE email = $1
+      `
+   var user User
+
+   ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+   defer cancel()
+
+ 
+
+
+// Cont'd on next slide
+
+Users (18)
+// Filename: internal/data/users.go
+. . .
+   
+    err := u.DB.QueryRowContext(ctx, query, email).Scan(
+        &user.ID,
+        &user.CreatedAt,
+        &user.Username,
+        &user.Email,
+        &user.Password.hash,
+        &user.Activated,
+        &user.Version,
+    )
+     
+ 
+
+
+
+// Cont'd on next slide
+
+Users (19)
+// Filename: internal/data/users.go
+. . .
+       if err != nil {
+        switch {
+        case errors.Is(err, sql.ErrNoRows):
+            return nil, ErrRecordNotFound
+        default:
+            return nil, err
+        }
+    }
+
+    return &user, nil
+}
+     
+
+// Cont'd on next slide
+
+Let's take a break and talk about the Update() method that we will implement next. Let's assume that multiple people can update the user's information (the user, the admin, etc.) We want to be able to prevent the changes made by one person being overwritten by someone else who is also making changes at the same time.  So what we will do is perform optimistic locking. We will rely on the version field to help us keep try of whether a change was made while we were try to make our own update.
+
+Note: Although the chances of two people trying to update data at the same time is really small. I want to show this technique because it is extremely applicable for example 100 shoppers wanting to a buy a product where only 50 remain. Let's implement the Update method.
+
+Users (20)
+
+Users (21)
+// Filename: internal/data/users.go
+. . .
+ // Update a User. If the version number is different
+ // than what is was before the ran the query, it means
+ // someone did a previous edit or is doing an edit, so
+ // our query will fail and we would need to try again a bit later 
+func (u UserModel) Update (user *User) error { 
+    query := `
+        UPDATE users 
+        SET username = $1, email = $2, password_hash = $3,
+            activated = $4, version = version + 1
+        WHERE id = $5 AND version = $6
+        RETURNING version
+        `
+
+   
+
+// Cont'd on next slide
+
+Users (22)
+// Filename: internal/data/users.go
+. . .
+ 
+     args := []any{
+        user.Username,
+        user.Email,
+        user.Password.hash,
+        user.Activated,
+        user.ID,
+        user.Version,
+    }
+
+    ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+    defer cancel()
+
+    err := u.DB.QueryRowContext(ctx, query, args...).Scan(&user.Version)
+   
+
+// Cont'd on next slide
+
+Users (23)
+// Filename: internal/data/users.go
+. . .
+ // Check for errors during update 
+    if err != nil {
+        switch {
+            case err.Error() == `pq: duplicate key value violates 
+                                 unique constraint "users_email_key"`:
+                return ErrDuplicateEmail
+            case errors.Is(err, sql.ErrNoRows):
+                return ErrEditConflict
+            default:
+                return err
+            }
+  }
+
+    return nil
+}
+
+     // Cont'd on next slide
+
+We need to define ErrEditConflict in internal/data/errors.go
+
+
+We need to define the validate.Matches() method and the validator.EmailRX regex in internal/validator/validator.go
+
+We need to define an editConflictResponse() method in cmd/api/errors.go which is called when we have an edit conflict error
+
+
+Let's keep going
+Users (24)
+
+Users (25)
+// Filename: internal/data/errors.go
+package data 
+
+import (
+    "errors"
+)
+
+var ErrRecordNotFound = errors.New("record not found")
+var ErrEditConflict   = errors.New("edit conflict")
+
+
+Users (26)
+// Filename: cmd/api/errors.go
+. . .
+// send an error response if we have an edit conflict status 409 
+func (a *applicationDependencies)editConflictResponse(w http.ResponseWriter,
+                                                     r *http.Request)  {
+
+     message := "unable to update the record due to an edit conflict,
+                 please try again"
+     a.errorResponseJSON(w, r, http.StatusConflict, message)
+
+}
+
+Users (27)
+// Filename: internal/validator/validator.go
+import (
+	"regexp"
+  . . . 
+)
+
+// Regex to check if an email is valid
+var EmailRX = regexp.MustCompile(
+"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$")
+
+. . .
+
+// Check if email provided is valid
+func Matches(value string, rx *regexp.Regexp) bool {
+	return rx.MatchString(value)
+}
+    
+// Cont'd on next slide  
+
+Users (28)
+It's now time to create our handler for the User. We will create a new file cmd/api/users.go
+
+$ touch cmd/api/users.go
+
+We will create an endpoint to create/register a new user
+
+   POST   /v1/users        registerUserHandler 
+
+Users (29)
+// Filename: cmd/api/users.go
+import (
+    "errors"
+    "net/http"
+
+    "github.com/lewisdalwin/craboo/internal/data"
+    "github.com/lewisdalwin/craboo/internal/validator"
+)
+
+func (a *applicationDependencies)registerUserHandler(w http.ResponseWriter,
+                                                     r *http.Request) {
+// Get the passed in data from the request body and store in a temporary struct
+   var incomingData struct {
+       Username string  `json:"username"`
+   	    Email  string  `json:"email"`
+   	    Password  string  `json:"password"`
+   }
+
+// Cont'd on next slide
+
+Users (30)
+// Filename: cmd/api/users.go
+. . . 
+
+err := app.readJSON(w, r, &incomingData)
+   if err != nil {
+       a.badRequestResponse(w, r, err)
+       return
+   }
+// we will add the password later after we have hashed it
+   user := &data.User{
+       	Username: incomingData.Username,
+       	Email: incomingData.Email,
+       	Activated: false,
+   }
+// Cont'd on next slide
+
+Users (31)
+// Filename: cmd/api/users.go
+. . . 
+// hash the password and store it along with the cleartext version
+    err = user.Password.Set(incomingData.Password)
+    if err != nil {
+        a.serverErrorResponse(w, r, err)
+        return
+    }
+// Perform validation for the User
+   v := validator.New()
+
+   data.ValidateUser(v, user)
+   if !v.IsEmpty() {
+        a.failedValidationResponse(w, r, v.Errors)
+        return
+    }
+
+  
+// Cont'd on next slide
+
+Users (32)
+// Filename: cmd/api/users.go
+. . . 
+  err = a.userModel.Insert(user)   // we will add userModel to main() later
+  if err != nil {
+        switch {
+           case errors.Is(err, data.ErrDuplicateEmail):
+              v.AddError("email", "a user with this email address already exists")
+              a.failedValidationResponse(w, r, v.Errors)
+           default:
+              a.serverErrorResponse(w, r, err)
+        }
+       return
+    }
+  
+// Cont'd on next slide
+
+Users (33)
+// Filename: cmd/api/users.go
+. . . 
+  
+   data := envelope {
+       "user": user,
+   }
+// Status code 201 resource created
+   err = a.writeJSON(w, http.StatusCreated, data, nil)
+   if err != nil {
+       a.serverErrorResponse(w, r, err)
+       return
+   }
+}
+
+Users (34)
+// Filename: cmd/api/main.go
+. . .
+type applicationDependencies struct {
+    config serverConfig
+    logger *slog.Logger
+    commentModel data.CommentModel
+    userModel data.UserModel
+}
+
+. . .
+
+appInstance := &applicationDependencies {
+        config: settings,
+        logger: logger,
+        userModel: data.UserModel {DB: db},
+    }
+
+. . .
+
+Users (35)
+// Filename: routes.go
+. . .
+func (a *applicationDependencies) routes()  http.Handler {
+ . . .
+
+ router.HandlerFunc(http.MethodPost, "/v1/users", a.registerUserHandler)
+
+.  . . 
+
+
+Test time
+Test by creating a new user
+
+$ BODY1='{"username":"Dalwin Lewis", "email":"dlewis@ub.edu.bz", 
+         "password": "fishfoot"}'
+$ curl -i -d "$BODY1" localhost:4000/v1/users
+
+
+Your Task: Log into postgreSQL and verify that the user was created successfully.
+
+$ make db/psql
+
+ Check that validation works
+
+ $ BODY2='{"username":"", "email":"", "password": "fishfoot"}'
+ $ curl -i -d "$BODY2" localhost:4000/v1/users
+
+
+Sending Emails(1)
+So let's assume that you have registered a user. We would like to then send them an email so that they can activate their account. We want to tackle this next.
+
+
+Note that since sending an email takes time (asynchronous), we will send the email using a goroutine.
+
+
+We will need to signup for a free email service provider (mailtrap) to test and ensure that our feature works properly.
+
+https://mailtrap.io/
+
+
+NOTE:  Create a new branch named send-email
+
+Setup an SMTP Server
+We will use Mailtrap as our SMTP(Simple Mail Transfer Protocol)
+
+Mailtrap will provide us with a testing inbox that we can send our emails to. This way we can see check that our app would be able to send real emails correctly to real users when the app goes into production
+
+go ahead and go to https://mailtrap.io/register/signup and signup for an account. I use my Google credentials to sign up, so I suggest you do the same. 
+
+Watch this video where I sign up for an account to see how its done if you need help https://youtu.be/ZII926rk5v8?feature=shared 
+
+
+Sending Email(2)
+We will first create an email template
+
+We will then write code that sends an email and set the SMTP server setting in command line arguments
+
+We will then update our registerUserHandler handler to send the email as a background job using a goroutine
+
+Finally we will update the graceful shutdown feature to ensure that we wait for any email operation to complete before shutting down our server.
+
+Quite a bit to do but the lessons learned are transferable
+
+Create an email template (1)
+Create a new file. The file will have a .'tmpl' extension
+
+   $ mkdir -p internal/mailer/templates
+
+   $ touch internal/mailer/templates/user_welcome.tmpl
+
+This file will contain two versions of our template (a html version and a text version)
+
+Create an email template (2)
+// Filename: internal/mailer/templates/user_welcome.tmpl
+
+
+{{define "subject"}}Welcome to the Comments Community!{{end}}
+
+{{define "plainBody"}}
+Hi,
+
+Thanks for signing up for a Comments Community account. We're excited to have you on board!
+
+For future reference, your user ID number is {{.ID}}.
+
+// Cont'd on next slide
+
+Create an email template (3)
+// Filename: internal/mailer/templates/user_welcome.tmpl
+. . .
+
+Thanks,
+
+The Comments Community Team
+{{end}}
+
+{{define "htmlBody"}}
+<!doctype html>
+<html>
+
+
+
+Create an email template (3)
+// Filename: internal/mailer/templates/user_welcome.tmpl
+. . .
+<head>
+    <meta name="viewport" content="width=device-width" />
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+</head>
+
+<body>
+    <p>Hi,</p>
+    <p>Thanks for signing up for a Comments Community account. We're excited 
+       to have you on board!</p>
+    <p>For future reference, your user ID number is {{.ID}}.</p>
+    <p>Thanks,</p>
+    <p>The Comments Community Team</p>
+</body>
+
+</html>
+{{end}}
+
+Send an email (1)
+We will import a package that helps us send email
+
+   $ go get github.com/go-mail/mail/v2@v2
+
+Create a file to hold the code that performs the sending of the email. We will call this function from our handler
+
+$ touch internal/mailer/mailer.go
+
+
+Send an email (2)
+// Filename: internal/mailer/mailer.go
+package mailer
+
+import (
+    "bytes"
+    "embed"
+    "html/template"
+    "time"
+
+    "github.com/go-mail/mail/v2"
+)
+// When we build our app for production, we want to include the templates
+// so we will use the go emded feature which creates a virtual file system
+// for us. To do this, we will use a special syntax that looks like a comment
+// but it is not a comment '//go:embed "templates"', it is a directive to Go
+// to build a virtual filesystem for the 'templates directory'
+
+// Cont'd on next slide
+
+Send an email (3)
+// Filename: internal/mailer/mailer.go
+. . .
+// this allow us to not need a  separate server for serving static files
+//go:embed "templates"
+var templateFS embed.FS     // embed the files from templates into our program
+
+// dialer is a connection to the SMTP server
+// sender is who is sending the email to the new user
+type Mailer struct {
+    dialer  *mail.Dialer
+    sender  string
+}
+// Configure a SMTP connection instance using our credentials from Mailtrap
+func New(host string, port int, username, password, sender string) Mailer {
+    dialer := mail.NewDialer(host, port, username, password)
+    dialer.Timeout = 5 * time.Second
+
+
+// Cont'd on next slide
+
+Send an email (4)
+// Filename: internal/mailer/mailer.go
+. . .
+return Mailer{
+        dialer: dialer,
+        sender: sender,
+    }
+}
+
+// Send the email to the user. The data parameter is for the dynamic data
+// to inject into the template
+func (m Mailer) Send(recipient, templateFile string, data any) error {
+    tmpl, err := template.New("email").ParseFS(templateFS,
+                                               "templates/"+templateFile)
+    
+    if err != nil {
+        return err
+    }
+
+
+
+Send an email (5)
+// Filename: internal/mailer/mailer.go
+. . .
+// fill in the subject part
+subject := new(bytes.Buffer)
+err = tmpl.ExecuteTemplate(subject, "subject", data)
+if err != nil {
+   return err
+}
+
+// fill in the plainBody part
+plainBody := new(bytes.Buffer)
+err = tmpl.ExecuteTemplate(plainBody, "plainBody", data)
+if err != nil {
+   return err
+}
+
+
+// Cont'd on next slide
+
+Send an email (6)
+// Filename: internal/mailer/mailer.go
+. . .
+// fill in the htmlBody part
+htmlBody := new(bytes.Buffer)
+err = tmpl.ExecuteTemplate(htmlBody, "htmlBody", data)
+if err != nil {
+   return err
+}
+
+// Craft the message from the parts above
+msg := mail.NewMessage()
+msg.SetHeader("To", recipient)
+msg.SetHeader("From", m.sender)
+msg.SetHeader("Subject", subject.String())
+msg.SetBody("text/plain", plainBody.String())
+msg.AddAlternative("text/html", htmlBody.String())
+
+
+// Cont'd on next slide
+
+Send an email (7)
+// Filename: internal/mailer/mailer.go
+. . .
+// send the message. Try to do this at most 3 times before giving up
+ for i := 1; i <= 3; i++ {
+    err = m.dialer.DialAndSend(msg)
+    // If everything worked, return nil.
+    if err == nil {
+       return nil
+    }
+
+    // If it didn't work, sleep for a short time and retry.
+    // We can increase this sleep time if the sending is done in the background
+    time.Sleep(500 * time.Millisecond)
+  }
+
+    return err            // give up
+}
+
+
+
+Configure SMTP settings (1)
+We need to add our credentials to the configuration struct in main as well as add flags so that we can pass in these credentials from the command line.
+
+
+Configure SMTP settings (2)
+// Filename: cmd/api/main.go
+. . .
+package main
+
+import (
+     . . .
+    "sync"
+    "github.com/lewisdalwin/craboo/internal/mailer"
+    . . .
+)
+
+type config struct {
+   . . .
+
+   smtp struct {
+
+
+
+// Cont'd on next slide
+
+Configure SMTP settings (2)
+// Filename: cmd/api/main.go
+. . .
+        host     string
+        port     int
+        username string
+        password string
+        sender   string
+    }  
+}
+
+
+// Cont'd on next slide
+
+Configure SMTP settings (2)
+// Filename: cmd/api/main.go
+. . .
+// we need to make the mailer available to the handler
+   type applicationDependencies struct {
+       . . .
+       mailer mailer.Mailer
+       wg  sync.WaitGroup           // need this later for background jobs
+}
+// Add flags
+func main() {
+    . . .
+    flag.StringVar(&settings.smtp.host,
+                    "smtp-host", "sandbox.smtp.mailtrap.io", "SMTP host")
+    // We have port 25, 465, 587, 2525. If 25 doesn't work choose another
+    flag.IntVar(&settings.smtp.port, "smtp-port", 25, "SMTP port")
+    // Use your Username value provided by Mailtrap
+    flag.StringVar(&settings.smtp.username, "smtp-username",
+                   "a7420fc0883489", "SMTP username")
+
+// Cont'd on next slide
+
+Configure SMTP settings (2)
+// Filename: cmd/api/main.go
+. . .
+    // Use your Password value provided by Mailtrap
+    flag.StringVar(&settings.smtp.password, "smtp-password",
+                   "e75ffd0a3aa5ec", "SMTP password")
+
+    flag.StringVar(&settings.smtp.sender, "smtp-sender",
+          "Comments Community <no-reply@commentscommunity.dalwinlewis.net>",
+          "SMTP sender")
+. . .
+appInstance := &applicationDependencies {
+        config: settings,
+        logger: logger,
+        userModel: data.UserModel {DB: db},
+        mailer: mailer.New(settings.smtp.host, settings.smtp.port,
+        settings.smtp.username, settings.smtp.password, settings.smtp.sender),
+    }
+. . .
+
+
+Update registerUserHandler (1)
+// Filename: cmd/api/users.go
+. . . 
+   data := envelope {
+       "user": user,
+   }
+// Send the email as a Goroutine. We do this because it might take a long time
+// and we don't want our handler to wait for that to finish. We will implement 
+// the background() function later
+  a.background(func() {
+  err = a.mailer.Send(user.Email, "user_welcome.tmpl", user)
+  if err != nil {
+     a.logger.Error(err.Error())
+  }
+})
+. . .
+}
+
+Update registerUserHandler (2)
+// Filename: cmd/api/helpers.go
+. . . 
+// Accept a function and run it in the background also recover from any panic
+func (a *applicationDependencies) background(fn func()) {
+    a.wg.Add(1) // Use a wait group to ensure all goroutines finish before we exit
+    go func() {
+        defer a.wg.Done()     // signal goroutine is done
+        defer func() {
+           err := recover() 
+           if err != nil {
+                a.logger.Error(fmt.Sprintf("%v", err))
+            }
+        }()
+       fn()     // Run the actual function
+   }()
+}
+
+Update Graceful Shutdown(2)
+// Filename: cmd/api/server.go
+. . .
+go func() {
+ . . .
+  defer cancel()
+ // we will only write to the error channel if there is an error
+  err := apiServer.Shutdown(ctx)
+  if err != nil {
+     shutdownError <- err
+  }
+ // Wait for background tasks to complete
+   a.logger.Info("completing background tasks", "address", apiServer.Addr)
+   a.wg.Wait()
+  shutdownError <- nil           // successful shutdown
+}()
+. . .
+
+Test time
+Let's create a new user and check our Mailtrap inbox to see if the email was delivered. Let's also time how long the process takes to very that the handler does not wait for the email to be delivered before exiting
+
+$ BODY4='{"username": "Jane Doe", "email": "jane@example.com", "password": "pigtailbone"}'
+
+$ curl -w '\nTime: %{time_total}\n' -d "$BODY4" localhost:4000/v1/users
+
+
+
+
+
+Test time
+
+User Activation (1)
+So we registered our user and we sent them an email
+
+What we want to do now is have them verify that the email they used to signup for our service actually belongs to them. This will prevent our API from being spammed with fake emails.
+
+This is called the user activation step
+
+We will achieve this using activation token that we will store in a database table. We will send the user a token that they need to send back to us. We will compare it with the one we have stored in the database table. If they match and the token has not yet expired, we will change the activated field from false to true.
+
+Our tokens will be generated by a cryptographically secure random number generator (CSPRNG)
+
+NOTE:  Create a new branch named activate-user
+
+Create the Tokens table (1)
+We will start off by creating a table to hold the tokens 
+
+   $ make db/migrations/new name=create_tokens_table
+
+
+Write the sql to create the tokens table. Note that we store a hash of the token, the associated user, the time when the token will expire and what purpose does the token serve (scope) - is it for activation, authentication.
+
+-- Filename: migrations/000003_create_tokens_table.up.sql
+CREATE TABLE IF NOT EXISTS tokens (
+    hash bytea PRIMARY KEY,
+    user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+    expiry timestamp(0) WITH TIME ZONE NOT NULL,
+    scope text NOT NULL
+);
+
+Create the Tokens table (2)
+
+Write the sql to remove the tokens table
+
+-- Filename: migrations/000003_create_tokens_table.down.sql
+DROP TABLE IF EXISTS tokens;
+
+
+Create the Tokens table (3)
+
+Let's create our file that will contain our token creation logic
+   
+    $ touch internal/data/tokens.go
+
+
+We will proceed to define a 'Token' type in this file
+Generate Tokens (1)
+
+Generate Tokens (2)
+// Filename: internal/data/tokens.go
+package data
+
+import (
+    "context"
+    "crypto/rand"
+    "crypto/sha256"
+    "database/sql"
+    "encoding/base32"
+    "time"
+
+    "github.com/lewisdalwin/craboo/internal/validator"
+)
+
+// Purpose of the token
+const ScopeActivation = "activation"
+
+
+// Cont'd on next slide    
+
+Generate Tokens (3)
+// Filename: internal/data/tokens.go
+. . .
+// Define our token
+type Token struct {
+    Plaintext string
+    Hash      []byte
+    UserID    int64
+    Expiry    time.Time
+    Scope     string
+}
+// Generate a token for the user
+func generateToken(userID int64, ttl time.Duration, scope string) (*Token, error) {
+    token := &Token {
+        UserID: userID,
+        Expiry: time.Now().Add(ttl),
+        Scope: scope,
+    }
+    
+// Cont'd on next slide
+
+Generate Tokens (4)
+// Filename: internal/data/tokens.go
+. . .
+// Generate the actual token. We create a byte slice and fill it
+// with random values (rand.Read)
+randomBytes := make([]byte, 16)
+_, err := rand.Read(randomBytes)
+if err != nil {
+   return nil, err
+}
+// Encode the random bytes using base-32
+token.Plaintext = base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(randomBytes)
+// Now we hash the encoding. 
+hash := sha256.Sum256([]byte(token.Plaintext))
+token.Hash = hash[:]                    // array to slice conversion
+
+
+return token,  nil
+}
+
+Generate Tokens (5)
+Let's now create a 'TokenModel' so that we can interact with the tokens table in our database. Before we do that we will add a method to validate the tokens
+   
+
+Let's add this at the bottom of internal/data/tokens.go
+
+Generate Tokens (6)
+// Filename: internal/data/tokens.go
+. . .
+// Validate the token the client sends back to us to be 26 bytes long
+func ValidateTokenPlaintext(v *validator.Validator, tokenPlaintext string) {
+    v.Check(tokenPlaintext != "", "token", "must be provided")
+    v.Check(len(tokenPlaintext) == 26, "token", "must be 26 bytes long")
+}
+
+// Our access to the database
+type TokenModel struct {
+    DB *sql.DB
+}
+// The New() method creates and returns a new token. It calls Insert() as a 
+// helper method
+func (t TokenModel) New(userID int64, ttl time.Duration, scope string) (*Token, error) {
+
+
+// Cont'd on next slide
+
+Generate Tokens (7)
+// Filename: internal/data/tokens.go
+. . .
+  token, err := generateToken(userID, ttl, scope)
+  if err != nil {
+     return nil, err
+  }
+
+  err = t.Insert(token)
+  return token, err
+}
+
+// Do the actual insert in to the database table
+func (t TokenModel) Insert(token *Token) error {
+    query := `
+              INSERT INTO tokens (hash, user_id, expiry, scope) 
+              VALUES ($1, $2, $3, $4)
+            `
+
+// Cont'd on next slide
+
+Generate Tokens (8)
+// Filename: internal/data/tokens.go
+. . .
+  args := []any{token.Hash, token.UserID, token.Expiry, token.Scope}
+  
+  ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+  defer cancel()
+
+  _, err := t.DB.ExecContext(ctx, query, args...)
+  return err
+}
+
+// Delete a token based on the type and the user
+func (t TokenModel) DeleteAllForUser(scope string, userID int64) error {
+  query := `
+            DELETE FROM tokens 
+            WHERE scope = $1 AND user_id = $2
+          `
+
+// Cont'd on next slide
+
+Generate Tokens (9)
+// Filename: internal/data/tokens.go
+. . .
+    ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+    defer cancel()
+
+    _, err := t.DB.ExecContext(ctx, query, scope, userID)
+    return err
+}
+
+
+Generate Tokens (10)
+We need to now add our model to our dependency struct in main.
+  
+
+Update main (1)
+// Filename: cmd/api/main.go
+. . .
+type applicationDependencies struct {
+    . . .
+    tokenModel data.TokenModel
+}
+
+. . .
+appInstance := &applicationDependencies {
+        . . .
+        tokenModel: data.TokenModel{DB: db},
+    }
+
+. . .
+
+Update registerUserHandler(1)
+// Filename: cmd/api/users.go
+. . .
+import (
+   . . .
+   "time"
+  . . .
+)
+ . . .
+err = a.userModel.Insert(user)   
+if err != nil {
+   switch {
+        case errors.Is(err, data.ErrDuplicateEmail):
+           v.AddError("email", "a user with this email address already exists")
+              a.failedValidationResponse(w, r, v.Errors)
+       
+// Cont'd on next page
+
+Update registerUserHandler(2)
+// Filename: cmd/api/users.go
+. . .
+ default:
+     a.serverErrorResponse(w, r, err)
+ }
+  return
+}
+// Generate a new activation token which expires in 3 days
+token, err := a.tokenModel.New(user.ID, 3*24*time.Hour, data.ScopeActivation)
+if err != nil {
+    a.serverErrorResponse(w, r, err)
+    return
+}
+// Cont'd on next page
+
+Update registerUserHandler(3)
+// Filename: cmd/api/users.go
+. . .
+// Send the user id and the activation to the mailer
+a.background(func() {
+  data := map[string]any{
+            "activationToken": token.Plaintext,
+            "userID":          user.ID,
+        }
+  err = a.mailer.Send(user.Email, "user_welcome.tmpl", data)
+  if err != nil {
+     a.logger.Error(err.Error())
+  }
+})
+
+. . .
+
+Update email template (1)
+// Filename: internal/mailer/templates/user_welcome.tmpl
+
+
+{{define "subject"}}Welcome to the Comments Community!{{end}}
+
+{{define "plainBody"}}
+Hi,
+
+Thanks for signing up for a Comments Community account. We're excited to have you on board!
+
+For future reference, your user ID number is {{.userID}}.
+
+// Cont'd on next slide
+
+Update email template (2)
+// Filename: internal/mailer/templates/user_welcome.tmpl
+ . . .
+  Please send a request to the `PUT /v1/users/activated` endpoint with 
+  the  following JSON body to activate your account:
+
+  {"token": "{{.activationToken}}"}
+
+  Please note that this is a one-time use token and it will expire in 3 days.
+
+  Thanks,
+
+  The Comments Community Team
+  {{end}}
+
+// Cont'd on next slide
+
+Update email template (3)
+// Filename: internal/mailer/templates/user_welcome.tmpl
+. . .
+{{define "htmlBody"}}
+<!doctype html>
+<html>
+
+<head>
+    <meta name="viewport" content="width=device-width" />
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+</head>
+
+<body>
+    <p>Hi,</p>
+    <p>Thanks for signing up for a Comments Community account. We're excited 
+       to have you on board!</p>
+
+// Cont'd on next slide
+
+Update email template (3)
+// Filename: internal/mailer/templates/user_welcome.tmpl
+. . .
+    <p>For future reference, your user ID number is {{.userID}}.</p>
+    <p>Please send a request to the <code>PUT /v1/users/activated</code> 
+       endpoint with the following JSON body to activate your account:</p>
+    <pre><code>
+    {"token": "{{.activationToken}}"}
+    </code></pre>
+    <p>Please note that this is a one-time use token and it will 
+       expire in 3 days.</p>
+
+    <p>Thanks,</p>
+    <p>The Comments Community Team</p>
+</body>
+</html>
+{{end}}
+
+Create Activation handler (1)
+All we need to do now is implement the handler for the endpoint that the user will visit with their activation token. Our handler needs to compare the user-provided token with the one we safely stored in our database table. If they match we will update the activated field in the user's table to true. Once that is done we delete the token so that it cannot be reused.
+  
+
+Create Activation handler (2)
+// Filename: cmd/api/users.go
+. . .
+func (a *applicationDependenies) activateUserHandler(w http.ResponseWriter, r *http.Request) {
+// Get the body from the request and store in temporary struct
+    var incomingData struct {
+        TokenPlaintext string  `json:"token"`
+    }
+    err := a.readJSON(w, r, &incomingData)
+    if err != nil {
+      a.badRequestResponse(w, r, err)
+      return
+    }
+
+// Cont'd on next slide
+
+Create Activation handler (2)
+// Filename: cmd/api/users.go
+. . .
+
+// Validate the data
+   v := validator.New()
+   data.ValidateTokenPlaintext(v, incomingData.TokenPlaintext)
+   if !v.IsEmpty() {
+        a.failedValidationResponse(w, r, v.Errors)
+        return
+    }
+// Let's check if the token provided belongs to the user
+// We will implement the GetForToken() method later
+   user, err := a.userModel.GetForToken(data.ScopeActivation,
+                                        incomingData.TokenPlaintext)
+
+// Cont'd on next slide
+
+Create Activation handler (3)
+// Filename: cmd/api/users.go
+. . .
+    if err != nil {
+        switch {
+            case errors.Is(err, data.ErrRecordNotFound):
+                v.AddError("token", "invalid or expired activation token")
+                a.failedValidationResponse(w, r, v.Errors)
+           default:
+                a.serverErrorResponse(w, r, err)
+        }
+      return
+   }
+
+
+// Cont'd on next slide
+
+Create Activation handler (4)
+// Filename: cmd/api/users.go
+. . .
+// User provided the right token so activate them
+     user.Activated = true
+     err = a.userModel.Update(user)
+     if err != nil {
+        switch {
+            case errors.Is(err, data.ErrEditConflict):
+                a.editConflictResponse(w, r)
+            default:
+                a.serverErrorResponse(w, r, err)
+        }
+       return
+    }
+
+// Cont'd on next slide
+
+Create Activation handler (5)
+// Filename: cmd/api/users.go
+. . .
+// User has been activated so let's delete the activation token to 
+// prevent reuse. 
+err = a.tokenModel.DeleteAllForUser(data.ScopeActivation, user.ID)
+if err != nil {
+   a.serverErrorResponse(w, r, err)
+   return
+}
+
+// Send a response
+data := envelope {
+     "user": user,
+}
+
+// Cont'd on next slide
+
+Create Activation handler (6)
+// Filename: cmd/api/users.go
+. . .
+    err = a.writeJSON(w, http.StatusOK, data, nil)
+    if err != nil {
+       a.serverErrorResponse(w, r, err)
+    }
+}
+
+
+Implement GetForToken (1)
+// Filename: internal/data/users.go
+import (
+   . . .
+   "crypto/sha256"
+   . . .
+)
+
+. . .
+// Verify token to user. We need to hash the passed in token
+func (u UserModel) GetForToken(tokenScope, tokenPlaintext string) (*User, error) {
+    tokenHash := sha256.Sum256([]byte(tokenPlaintext))
+    
+
+
+// Cont'd on next slide
+
+Implement GetForToken (2)
+// Filename: internal/data/users.go
+. . .
+// We will do a join- I hope you still remember how to do a join
+   query := `
+        SELECT users.id, users.created_at, users.username,
+               users.email, users.password_hash, users.activated, users.version
+        FROM users
+        INNER JOIN tokens
+        ON users.id = tokens.user_id
+        WHERE tokens.hash = $1
+        AND tokens.scope = $2 
+        AND tokens.expiry > $3
+       `
+
+// Cont'd on next slide
+
+Implement GetForToken (3)
+// Filename: internal/data/users.go
+. . .
+   args := []any{tokenHash[:], tokenScope, time.Now()}
+   var user User
+   ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+   defer cancel()
+   err := u.DB.QueryRowContext(ctx, query, args...).Scan(
+        &user.ID,
+        &user.CreatedAt,
+        &user.Username,
+        &user.Email,
+        &user.Password.hash,
+
+
+        // Cont'd on next slide
+
+Implement GetForToken (4)
+// Filename: internal/data/users.go
+. . .
+   &user.Activated,
+   &user.Version,
+ )
+ if err != nil {
+ switch {
+   case errors.Is(err, sql.ErrNoRows):
+       return nil, ErrRecordNotFound
+   default:
+       return nil, err
+   }
+ }
+
+// Cont'd on next slide
+
+Implement GetForToken (5)
+// Filename: internal/data/users.go
+. . .
+ // Return the matching user.
+    return &user, nil
+}
+
+
+Add the Endpoint(1)
+// Filename: routes.go
+. . .
+func (a *applicationDependencies) routes()  http.Handler {
+ . . .
+// We use PUT instead of POST because PUT is idempotent 
+// and appropriate for this endpoint.  The activation
+// should only happens once, also we are not creating a resource
+ router.HandlerFunc(http.MethodPut, "/v1/users/activated",
+                                    a.activateUserHandler)
+
+.  . . 
+
+Test Time (1)
+Sign up a new user. We should get the activation code sent via email
+
+$ BODY='{"username": "John Doe", "email": "john@example.com", "password": "mangotree"}'
+
+$ curl -d "$BODY" localhost:4000/v1/users
+
+
+
+Activate the newly registered user. My received token is: 24JZ5QRS5Y7XOEHZY4KRJTB4U4
+
+
+curl -X PUT -d '{"token": "24JZ5QRS5Y7XOEHZY4KRJTB4U4"}' localhost:4000/v1/users/activated
+
+
+
+User Authentication (1)
+For a secure API, we would like to know for each request, which user is sending the request.
+
+Authenticating a user means we want to know/confirm who the user is. Is it Jane or John. We do not yet care what Jane and John can do with our API (authorization), only who they are.
+
+We will implement authentication using tokens. The tokens will be time-limited so that when they expire the client will need to request a fresh authentication token (I am sure you have seen this in action before with apps you have interacted with)
+
+
+
+
+NOTE:  Create a new branch named authenticate-user
+
+User Authentication (2)
+There are many ways of doing authentication: {Basic authentication, Stateful token authentication, Stateless authentication, API key authentication, OAuth 2.0 / OpenID Connect}
+
+We will opt for Stateful authentication. Dependending on the purpose of the API you are building, you might choose another authentication method.
+
+Stateful authentication involves the following steps:
+
+The client sends a request with their credentials
+
+We send them a bearer token (represents the user)
+
+For each request afterwards, the client needs to send their bearer token in the header of the request
+
+THis bearer token is time-limited, so the user need to ask for a new bearer token after a certain time has elapsed
+
+User Authentication (3)
+// Filename: internal/data/tokens.go
+. . .
+
+// Add a new entry to the token types
+const ScopeActivation = "activation"
+const ScopeAuthentication = "authentication"
+
+// Add struct tags. Only the token and the expiry time will be encoded
+// and sent in the JSON repsonse
+type Token struct {
+    Plaintext string      `json:"token"`     
+    Hash      []byte      `json:"-"`
+    UserID    int64       `json:"-"`
+    Expiry    time.Time   `json:"expiry"`
+    Scope     string      `json:"-"`
+}
+
+
+ . . .  
+
+User Authentication (4)
+It's now time to build the handler for the POST /v1/tokens/authentication endpoint that the user will call to get a bearer token in exchange for their credentials. Let's create a new file:
+
+   $ touch cmd/api/tokens.go
+
+
+In this file we will write our createAuthenticationTokenHandler()
+
+
+
+
+User Authentication (4)
+// Filename: cmd/api/tokens.go
+package main
+
+import (
+    "errors"
+    "net/http"
+    "time"
+
+    "github.com/lewisdalwin/craboo/internal/data"
+    "github.com/lewisdalwin/craboo/internal/validator"
+)
+
+func (a *applicationDependencies) createAuthenticationTokenHandler(w http.ResponseWriter, r *http.Request) {
+
+    
+
+// Cont'd on next slide 
+
+User Authentication (5)
+// Filename: cmd/api/tokens.go
+. . .
+// Get the body from the request and store in a temporary struct
+// The client will give us their email and password. We will will give them
+// a Bearer token
+    var incomingData struct {
+        Email    string `json:"email"`
+        Password string `json:"password"`
+    }
+    err := a.readJSON(w, r, &incomingData)
+    if err != nil {
+      a.badRequestResponse(w, r, err)
+      return
+    }
+
+// Cont'd on next slide 
+
+User Authentication (6)
+// Filename: cmd/api/tokens.go
+. . .
+    // Validate the email and password provided by the client.
+    v := validator.New()
+
+    data.ValidateEmail(v, incomingData.Email)
+    data.ValidatePasswordPlaintext(v, incomingData.Password)
+
+    if !v.IsEmpty() {
+        a.failedValidationResponse(w, r, v.Errors)
+        return
+    }
+    // Is there an associated user for the provided email?
+    user, err := a.userModel.GetByEmail(incomingData.Email)
+
+// Cont'd on next slide 
+
+User Authentication (7)
+// Filename: cmd/api/tokens.go
+. . .
+    if err != nil {
+        switch {
+            case errors.Is(err, data.ErrRecordNotFound):
+                a.invalidCredentialsResponse(w, r)
+            default:
+                a.serverErrorResponse(w, r, err)
+        }
+        return
+    }
+   // The user is found. Does their password match?
+   match, err := user.Password.Matches(incomingData.Password)
+
+
+// Cont'd on next slide 
+
+User Authentication (8)
+// Filename: cmd/api/tokens.go
+. . .
+    if err != nil {
+        a.serverErrorResponse(w, r, err)
+        return
+    }
+ // Wrong password
+ // We will define invalidCredentialsResponse() later
+   if !match {
+        a.invalidCredentialsResponse(w, r)
+        return
+    }
+ token, err := a.tokenModel.New(user.ID, 24*time.Hour, data.ScopeAuthentication)
+ if err != nil {
+// Cont'd on next slide 
+
+User Authentication (9)
+// Filename: cmd/api/tokens.go
+. . .
+   a.serverErrorResponse(w, r, err)
+   return
+ }
+
+ 
+   data := envelope {
+       "authentication_token": token,
+  }
+
+   // Return the bearer token
+   err = a.writeJSON(w, http.StatusCreated, data, nil)
+   if err != nil {
+      a.serverErrorResponse(w, r, err)
+    }
+}
+
+
+
+
+
+
+
+
+
+// Cont'd on next slide 
+
+User Authentication (10)
+// Filename: cmd/api/errors.go
+. . .
+
+// Return a 401 status code
+func (a *applicationDependencies) invalidCredentialsResponse(w http.ResponseWriter, r *http.Request) {
+    message := "invalid authentication credentials"
+    a.errorResponseJSON(w, r, http.StatusUnauthorized, message)
+}
+
+
+
+   
+
+
+
+
+
+
+
+
+// Cont'd on next slide 
+
+Add the endpoint (1)
+// Filename: routes.go
+. . .
+func (a *applicationDependencies) routes()  http.Handler {
+ . . .
+  router.HandlerFunc(http.MethodPost,
+             "/v1/tokens/authentication", a.createAuthenticationTokenHandler)
+
+.  . . 
+
+Test Time (1)
+Send our credentials for John Doe
+
+$ BODY='{"email": "john@example.com", "password": "mangotree"}'
+
+$ curl -d "$BODY" localhost:4000/v1/tokens/authentication
+
+
+Send an email for a non-existent user to check validation
+
+$ BODY='{"email": "peas@example.com", "password": "mangotree"}'
+
+
+
+User Authentication (11)
+Let's now update our app so that we check the Bearer token that we give the valid users.  If we get an invalid Bearer token we will generate a 401 Unauthorized response error message
+
+
+If the Bearer token is valid, we will add the user information to a  request context (a context allows us to store state - remember the user)
+
+Finally if we do not get a Bearer token, we will assume that the user is an anonymous user (maybe just trying out our API before signing up)
+
+User Authentication (12)
+// Filename: internal/data/users.go
+. . .
+
+// We create an anonymous user variable of type User. The fields are empty to 
+// denote we don't have any information about the user - hence anonymous.
+var AnonymousUser = &User{}
+
+type User struct {
+    . . .
+}
+
+// Let's check if the current user is anonymous
+// Note: Go will compare the addresses to determine if they are same,
+// not if they have the same field values
+func (u *User) IsAnonymous() bool {
+    return u == AnonymousUser
+}
+
+ . . . 
+
+User Authentication (13)
+Because we want to remember the user in between requests, we need to store information about the user somewhere. We will do that use the request Context that accompanies every request.
+
+
+A request Context is an object that can be used to store request-scoped data.  A new context is created for every HTTP request. Note: contexts do not persist between requests.
+
+
+We will add the user data to the context so that when the request is sent to our handlers, the handlers can access the user information. Let's create a new file to hold our code that sets up the context
+
+   $ touch cmd/api/context.go
+
+
+
+User Authentication (14)
+// Filename: cmd/api/context.go
+package main
+
+import (
+    "context"
+    "net/http"
+
+    "github.com/lewisdalwin/craboo/internal/data"
+)
+// we need to create an alias for the 'user' key that we will add to
+// the context object. The context object takes a key:value pair. However, the // context can be used by any other applications that our app interacts with // so we don't know if our 'user' key will be overwritten so we need to create // an alias to avoid that from happening
+type contextKey string
+
+
+
+
+// Cont'd on next slide
+
+User Authentication (15)
+// Filename: cmd/api/context.go
+. . . 
+// Great so we will pass in the 'user' key and cast it to the contextKey 
+// type just like how you would cast a double to an int - double(45) -> 45.0
+// Now when we want to add some info about the user, the entry will be:
+// userContextKey: info.
+// Result: It is highly unlikely that our API will interact with some other 
+// third-party service that also needs access to the request context and it
+// also uses the key 'userContextKey' as the name of its key.
+const userContextKey = contextKey("user")
+
+// Update the request context with the user information
+// We return the request context with user-info added
+func (a *applicationDependencies) contextSetUser(r *http.Request,
+                                  user *data.User) *http.Request {
+
+
+ // Cont'd on next slide
+
+User Authentication (16)
+// Filename: cmd/api/context.go
+. . . 
+// WithValue() expects the original context along with the new
+// key:value pair you want to update it with
+    ctx := context.WithValue(r.Context(), userContextKey, user)
+    return r.WithContext(ctx)
+}
+
+// Retrieve the user info when we expect it to be present (registered users)
+// We can panic here because it means something went unexpectedly wrong
+// .(*data.User) converts the value from a generic type (any) to a User type
+func (a *applicationDependencies) contextGetUser(r *http.Request) *data.User {
+    user, ok := r.Context().Value(userContextKey).(*data.User)
+    if !ok {
+        panic("missing user value in request context")
+    }
+
+    return user
+}
+
+
+User Authentication (17)
+So the last thing we need to do is write the authentication middleware that will check if the user is anonymous or registered and store either the user info our the anonymousUser type in the request context before forwarding the request to the handlers.
+
+
+
+Let's head back to our middleware file cmd/api/middleware.go to implement this new middleware
+
+User Authentication (18)
+// Filename: cmd/api/middleware.go
+package main
+
+import (
+    "errors"
+    . . .
+    "strings"
+    . . .
+
+    "github.com/lewisdalwin/craboo/internal/data"
+    "github.com/lewisdalwin/craboo/internal/validator"
+    . . .
+)
+
+func (a *applicationDependencies) authenticate(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+ // Cont'd on next slide
+
+User Authentication (19)
+// Filename: cmd/api/middleware.go
+. . .
+// This header tells the servers not to cache the response when
+// the Authorization header changes. This also means that the server is not
+// supposed to serve the same cached data to all users regardless of their
+// Authorization values. Each unique user gets their own cache entry
+ w.Header().Add("Vary", "Authorization")
+
+// Get the Authorization header from the request. It should have the 
+// Bearer token
+ authorizationHeader := r.Header.Get("Authorization")
+
+// If there is no Authorization header then we have an Anonymous user
+ if authorizationHeader == "" {
+    r = a.contextSetUser(r, data.AnonymousUser)
+    next.ServeHTTP(w, r)
+    return
+}
+
+ // Cont'd on next slide
+
+User Authentication (20)
+// Filename: cmd/api/middleware.go
+. . .
+// Bearer token present so parse it. The Bearer token is in the form
+// Authorization: Bearer IEYZQUBEMPPAKPOAWTPV6YJ6RM
+// We will implement invalidAuthenticationTokenResponse() later
+headerParts := strings.Split(authorizationHeader, " ")
+if len(headerParts) != 2 || headerParts[0] != "Bearer" {
+    a.invalidAuthenticationTokenResponse(w, r)
+    return
+}
+
+// Get the actual token
+token := headerParts[1]
+// Validate
+v := validator.New()
+
+
+
+ // Cont'd on next slide
+
+User Authentication (21)
+// Filename: cmd/api/middleware.go
+. . .
+data.ValidateTokenPlaintext(v, token)
+if  !v.IsEmpty() {
+    a.invalidAuthenticationTokenResponse(w, r)
+    return
+}
+
+// Get the user info associated with this authentication token
+user, err := a.userModel.GetForToken(data.ScopeAuthentication, token)
+if err != nil {
+   switch {
+     case errors.Is(err, data.ErrRecordNotFound):
+         a.invalidAuthenticationTokenResponse(w, r)
+     default:
+         a.serverErrorResponse(w, r, err)
+   }
+   return
+}
+ // Cont'd on next slide
+
+User Authentication (22)
+// Filename: cmd/api/middleware.go
+. . .
+// Add the retrieved user info to the context
+  r = app.contextSetUser(r, user)
+
+// Call the next handler in the chain.
+ next.ServeHTTP(w, r)
+ })
+}
+
+
+User Authentication (23)
+// Filename: cmd/api/errors.go
+. . .
+
+// We set the WWW-Authenticate header to give a hint to the user as
+// to what they need to provide. Don't want to leave them guessing
+func (a *applicationDependencies)invalidAuthenticationTokenResponse
+(w http.ResponseWriter, r *http.Request)  {
+
+     w.Header().Set("WWW-Authenticate", "Bearer")
+
+     message := "invalid or missing authentication token"
+     a.errorResponseJSON(w, r, http.StatusUnauthorized, message)
+
+}
+
+Use the middleware (1)
+// Filename: routes.go
+. . .
+func (a *applicationDependencies) routes()  http.Handler {
+ . . .
+  return a.recoverPanic(a.rateLimit(a.authenticate(router)))
+.  . . 
+
+Test Time (1)
+Send our credentials for John Doe
+
+$ BODY='{"email": "john@example.com", "password": "mangotree"}'
+
+$ curl -i -d "$BODY" localhost:4000/v1/tokens/authentication
+
+
+Send a request along with the Bearer token that is returned
+
+curl -i -H "Authorization: Bearer FXCZM44TVLC6ML2NXTOW5OHFUE" localhost:4000/v1/healthcheck
+
+
+Send a request with an invalid Bearer token
+
+curl -i -H "Authorization: Bearer FISHFOOT" localhost:4000/v1/healthcheck
+
+
+Test Time (2)
+Do not be alarmed if it takes a noticeably long time to authenticate the request. This is because we have not optimized our database (configure our connection pool) or used indices in our tables. We should not care too much about this at the start. Only after it works should we then go back and address the bottlenecks.
+
+Anyway let's move on to authorization. How much of the API do particular users have access to.  Can they POST? Can they DELETE?...
+
+
+Authorization (1)
+Because of Authentication, we now know that our client who made the request is either anonymous or is a valid user. We can now decide what privileges each has with respect to our API. This is what we term Authorization (who can do what on our system)
+
+
+Let's get started by writing middleware that protects our endpoints. To access our endpoints, you need to be a registered user who has already activated their account. Notice the pattern. Middleware allows us to do lots of powerful things like checking if the user of a service is a paying customer or from Central America etc. (so that they can get the lousy Netflix shows)
+
+NOTE:  Create a new branch named authorize-user
+
+Authorization Errors (1)
+// Filename: cmd/api/errors.go
+. . .
+// Note: 401 is Unauthorized (anonymous) and 403 is Forbidden (authenticated 
+// but not activated or don't have the right privilege)
+ 
+func (a *applicationDependencies) authenticationRequiredResponse(w http.ResponseWriter, r *http.Request) {
+    message := "you must be authenticated to access this resource"
+    a.errorResponseJSON(w, r, http.StatusUnauthorized, message)
+}
+
+
+func (a *applicationDependencies) inactiveAccountResponse(w http.ResponseWriter, r *http.Request) {
+    message := "your user account must be activated to access this resource"
+    a.errorResponseJSON(w, r, http.StatusForbidden, message)
+}
+
+
+
+Authorization Middleware (1)
+// Filename: cmd/api/middleware.go
+. . .
+// This middleware checks if the user is authenticated (not anonymous)
+func (a *applicationDependencies) requireAuthenticatedUser(next http.HandlerFunc) http.HandlerFunc {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+      
+       user := a.contextGetUser(r)
+
+       if user.IsAnonymous() {
+            a.authenticationRequiredResponse(w, r)
+            return
+       }
+        next.ServeHTTP(w, r)
+    })
+}
+
+
+
+
+Authorization Middleware (2)
+// Filename: cmd/api/middleware.go
+. . .
+// This middleware checks if the user is activated
+// It call the authentication middleware to help it do its job 
+func (a *applicationDependencies) requireActivatedUser(next http.HandlerFunc) http.HandlerFunc {
+    fn := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+       
+       user := a.contextGetUser(r)
+
+       if !user.Activated {
+            a.inactiveAccountResponse(w, r)
+            return
+      }
+
+       
+// Cont'd on next slide
+
+Authorization Middleware (2)
+// Filename: cmd/api/middleware.go
+. . .
+
+     next.ServeHTTP(w, r)
+    })
+//We pass the activation check middleware to the authentication 
+// middleware to call (next) if the authentication check succeeds
+// In other words, only check if the user is activated if they are
+// actually authenticated. 
+   return a.requireAuthenticatedUser(fn)
+}
+
+
+Wrap handlers (1)
+// Filename: cmd/api/routes.go
+
+// Notice that we have middleware that applies to every request
+// And now we have created middleware that protects the handlers
+func (a *applicationDependencies) routes()  http.Handler {
+  . . .
+  router.HandlerFunc(http.MethodPost,
+                     "/v1/comments", 
+                     a.requireActivatedUser(a.createCommentHandler))
+
+  router.HandlerFunc(http.MethodGet,
+                     "/v1/comments/:id",
+                     a.requireActivatedUser(a.displayCommentHandler))
+
+
+
+
+Wrap handlers (2)
+// Filename: cmd/api/routes.go
+
+func (a *applicationDependencies) routes()  http.Handler {
+  . . .
+  router.HandlerFunc(http.MethodPatch,
+                     "/v1/comments/:id",
+                     a.requireActivatedUser(a.updateCommentHandler))
+
+
+  router.HandlerFunc(http.MethodDelete,
+                     "/v1/comments/:id",
+                     a.requireActivatedUser(a.deleteCommentHandler))
+
+
+
+Wrap handlers (3)
+// Filename: cmd/api/routes.go
+
+func (a *applicationDependencies) routes()  http.Handler {
+  . . .
+    router.HandlerFunc(http.MethodGet,
+                       "/v1/comments",
+                        a.requireActivatedUser(a.listCommentsHandler))
+
+
+
+
+Test Time (1)
+Send our credentials for John Doe (John is already activated)
+
+$ BODY='{"email": "john@example.com", "password": "mangotree"}'
+
+$ curl -i -d "$BODY" localhost:4000/v1/tokens/authentication
+
+
+Send a request along with the Bearer token that is returned
+
+curl -i -H "Authorization: Bearer FXCZM44TVLC6ML2NXTOW5OHFUE" localhost:4000/v1/comments
+
+
+Your task: Check that users who have not yet activated their accounts receive a 403 - Forbidden status code. And check that anonymous users receive a 401 - Unauthorized status code
+
+
+Fine-Grained Permissions (1)
+So we now have restricted access to our API. What if we now want to restrict read/write access based on the user/user group. Let's tackle this next.
+
+
+Let's create to types of permissions - comments:read (fetch and filter) and comments:write (create, edit, delete)
+
+To implement this , we will use a many-to-many relationship using a linking table of course.  The participating tables will be the users table and the permission codes table (we need to create this). The linking table will contain the user id and the associated permission code id
+
+
+Let's create our tables
+
+Perform a migration for creating the permissions table
+
+   $ make db/migrations/new name=create_permissions_table
+Permission tables (1)
+
+Write the sql to create the permissions table. 
+
+-- Filename: migrations/000004_create_permissions_table.up.sql
+CREATE TABLE IF NOT EXISTS permissions (
+    id bigserial PRIMARY KEY,
+    code text NOT NULL
+);
+
+Permission tables (2)
+
+Write the sql to remove the permissions table
+
+-- Filename: migrations/000004_create_permissions_table.down.sql
+DROP TABLE IF EXISTS permissions;
+
+
+Permission tables (3)
+
+Perform the migration
+   
+    $ make db/migrations/up
+
+   
+Permission tables (4)
+
+Perform a migration for the linking table (users, permissions)
+
+   $ make db/migrations/new name=create_users_permissions_table
+Permission tables (5)
+
+Write the sql to create the users_permissions table. 
+
+-- Filename: migrations/000005_create_users_permissions_table.up.sql
+CREATE TABLE IF NOT EXISTS users_permissions (
+    user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+    permission_id bigint NOT NULL REFERENCES permissions ON DELETE CASCADE,
+    PRIMARY KEY (user_id, permission_id)
+);
+
+Permission tables (6)
+
+Write the sql to remove the users_permissions table
+
+-- Filename: migrations/000005_create_users_permissions_table.down.sql
+DROP TABLE IF EXISTS users_permissions;
+
+
+Permission tables (7)
+
+Perform the migration
+   
+    $ make db/migrations/up
+
+   
+Permission tables (8)
+
+Perform a migration for inserting initial permissions
+
+   $ make db/migrations/new name=insert_initial_permissions_table
+Permission tables (9)
+
+Write the sql for inserting the initial permissions 
+
+-- Filename: migrations/000006_insert_initial_permissions_table.up.sql
+INSERT INTO permissions (code)
+VALUES 
+    ('comments:read'),
+    ('comments:write');
+
+Permission tables (10)
+
+Write the sql to remove the initial permissions
+
+-- Filename: migrations/000006_insert_initial_permissions_table.down.sql
+DELETE FROM permissions 
+WHERE code IN ('comments:read', 'comments:write');
+Permission tables (11)
+
+Perform the migration
+   
+    $ make db/migrations/up
+
+   
+Permission tables (12)
+
+Following the pattern, once we have our tables, we need to write code (our model) that allows us to perform CRUD operations on our tables through the Go programming language.  Let's go ahead and build a PermissionModel.
+
+   
+$ touch internal/data/permissions.go
+
+The Permission model (1)
+
+The Permission model (2)
+// Filename: internal/data/permissions.go
+package data
+
+import (
+    "context"
+    "database/sql"
+    "slices"
+    "time"
+    "github.com/lib/pq"
+)
+// We will have the permissions in a slice which we will be able to search
+type Permissions []string
+// Is the permission code found for the Permissions slice
+func (p Permissions) Include(code string) bool {
+    return slices.Contains(p, code)
+}
+// Cont'd on next slide
+
+The Permission model (3)
+// Filename: internal/data/permissions.go
+. . .
+// Setup our model
+type PermissionModel struct {
+    DB *sql.DB
+}
+// What are all the permissions associated with the user
+func (p PermissionModel) GetAllForUser(userID int64) (Permissions, error) {
+    query := `
+               SELECT permissions.code
+               FROM permissions 
+               INNER JOIN users_permissions ON 
+               users_permissions.permission_id = permissions.id
+
+// Cont'd on next slide
+
+The Permission model (4)
+// Filename: internal/data/permissions.go
+. . .
+             . . .
+             INNER JOIN users ON users_permissions.user_id = users.id
+             WHERE users.id = $1
+          `
+    ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+    defer cancel()
+
+    rows, err := p.DB.QueryContext(ctx, query, userID)
+    if err != nil {
+        return nil, err
+    }  
+// Cont'd on next slide
+
+The Permission model (5)
+// Filename: internal/data/permissions.go
+. . .
+    // Ensure to release resources after use
+    defer rows.Close()
+   // Store the permissions for the user in our slice
+    var permissions Permissions
+    for rows.Next() {
+        var permission string
+
+        err := rows.Scan(&permission)
+        if err != nil {
+            return nil, err
+        }
+
+// Cont'd on next slide
+
+The Permission model (6)
+// Filename: internal/data/permissions.go
+. . .
+       permissions = append(permissions, permission)
+    } // end of for loop
+
+    err = rows.Err()
+    if err != nil {
+        return nil, err
+    }
+
+ return permissions, nil
+
+}
+
+// Add permissions for the user. Notice that this function accepts 
+// multiple permissions (...string)
+func (p PermissionModel) AddForUser(userID int64, codes ...string) error {
+
+// Cont'd on next slide
+
+The Permission model (7)
+// Filename: internal/data/permissions.go
+. . .
+   query := `
+        INSERT INTO users_permissions
+        SELECT $1, permissions.id FROM permissions 
+        WHERE permissions.code = ANY($2)
+       `
+   ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+   defer cancel()
+
+  // slices need to be converted to arrays to work in PostgreSQL
+   _, err := p.DB.ExecContext(ctx, query, userID, pq.Array(codes))
+
+   return err
+}
+
+
+
+
+Next we will update our application dependency struct in main()
+
+Then create the middleware we need to check the user request has the correct permissions
+
+Wrap the handlers with the permission middleware
+
+And finally update our create user (register) handler to give users a default permission when they sign up for our service
+
+   
+Permissions
+
+Add the model to main()
+// Filename: cmd/api/main.go
+. . .
+type applicationDependencies struct {
+    . . .
+    permissionModel data.PermissionModel
+}
+
+. . .
+
+appInstance := &applicationDependencies {
+   . . .
+   permissionModel: data. PermissionModel{DB: db},
+}
+
+. . .
+
+Permission Error
+// Filename: cmd/api/errors.go
+. . .
+// 403 Forbidden status if bad permission
+func (a *applicationDependencies) notPermittedResponse(w http.ResponseWriter,                                                       r *http.Request) {
+    message := "your user account doesn't have the
+                necessary permissions to access this resource"
+
+    a.errorResponseJSON(w, r, http.StatusForbidden, message)
+}
+
+
+Permission Middleware (1)
+// Filename: cmd/api/middleware.go
+. . .
+// This middleware checks if the user has the right permissions
+// We send the permission that is expected as an argument
+func (a *applicationDependencies) requirePermission
+                                  (permissionCode string, next http.HandlerFunc)
+                                  http.HandlerFunc { 
+     
+   fn := func(w http.ResponseWriter, r *http.Request) {
+       user := a.contextGetUser(r)
+       // get all the permissions associated with the user
+       permissions, err := a.permissionModel.GetAllForUser(user.ID)
+        if err != nil {
+            a.serverErrorResponse(w, r, err)
+            return
+        }
+
+
+// Cont'd on next slide
+
+Permission Middleware (2)
+// Filename: cmd/api/middleware.go
+. . .
+   if !permissions.Include(permissionCode) {
+            a.notPermittedResponse(w, r)
+            return
+   }
+   // they are good. Let's keep going
+   next.ServeHTTP(w, r)
+ }
+
+ return a.requireActivatedUser(fn)
+  
+}
+
+Wrap handlers (1)
+// Filename: cmd/api/routes.go
+// Authenticate -> check if activated -> check permissions
+// the require permissions middleware calls the activation middleware
+// i.e., if the user is activated then we check for permisisons
+func (a *applicationDependencies) routes()  http.Handler {
+  . . .
+  router.HandlerFunc(http.MethodPost,
+               "/v1/comments", 
+               a.requirePermission("comments:write", a.createCommentHandler))
+
+  router.HandlerFunc(http.MethodGet,
+              "/v1/comments/:id",
+              a.requirePermission("comments:read",a.displayCommentHandler))
+
+Wrap handlers (2)
+// Filename: cmd/api/routes.go
+
+func (a *applicationDependencies) routes()  http.Handler {
+  . . .
+  router.HandlerFunc(http.MethodPatch,
+                "/v1/comments/:id",
+                 a.requirePermission("comments:write", a.updateCommentHandler))
+
+  router.HandlerFunc(http.MethodDelete,
+                "/v1/comments/:id",
+                 a.requirePermission("comments:write", a.deleteCommentHandler))
+
+
+
+Wrap handlers (3)
+// Filename: cmd/api/routes.go
+
+func (a *applicationDependencies) routes()  http.Handler {
+  . . .
+    router.HandlerFunc(http.MethodGet,
+                   "/v1/comments",
+                   a.requirePermission("comments:read", a.listCommentsHandler))
+
+
+
+
+// Filename: cmd/api/users.go
+. . .
+err = a.userModel.Insert(user)   
+if err != nil {
+  . . . 
+}
+// Add the read permission for new users
+// If we wanted later, we could add functionally to add the write permission
+// when for example they made a payment and remove it when they stop paying
+err = a.permissionModel.AddForUser(user.ID, "comments:read")
+    if err != nil {
+        app.serverErrorResponse(w, r, err)
+        return
+    }
+. . .
+Update registerUserHandler(1)
+
+Test Time (1)
+I am feeling a bit lazy. The current users in our DB do not have any permissions assigned to them. I could add the permissions using a migration, but I will take a shortcut and just remove all the users and start fresh (in real life you can't do that. You would have to somehow add new features to existing users without beginning from scratch - that why they pay you the big bucks to figure stuff out).
+
+On second thought let we do it the right way, since being lazy is not an excuse to taking shortcuts.
+
+
+Let's add some SQL migrations. 
+
+Perform a migration for adding read permission to existing users
+
+   $ make db/migrations/new name=add_read_permission_to_exisitng_users
+Add read permission (1)
+
+Write the sql to add the read permission to existing users. I hope this query makes sense (the bulk of the work is done by the subquery
+
+
+-- Filename: migrations/000007_add_read_permission_to_exisitng_users.up.sql
+INSERT INTO users_permissions
+SELECT id, (SELECT id FROM permissions WHERE code = 'comments:read') 
+FROM users;
+
+
+Add read permission (2)
+
+Write the sql to remove the read permission for existing users.
+
+-- Filename: migrations/000007_create_permissions_table.down.sql
+DELETE FROM users_permissions
+WHERE permission_id = (SELECT id FROM permissions WHERE code = 'comments:read');
+
+
+
+Permission tables (3)
+
+Perform the migration
+   
+    $ make db/migrations/up
+
+   
+Permission tables (4)
+
+Let's give one random existing user the write permission so that we can test properly
+
+   $ make db/migrations/new name=add_write_permission_to_random_user
+Permission tables (5)
+
+Write the sql to give one random existing user the write permission
+
+-- Filename: migrations/000008_add_write_permission_to_random_user.up.sql
+INSERT INTO users_permissions
+VALUES (
+    (SELECT id FROM users WHERE email = 'john@example.com'),
+    (SELECT id FROM permissions WHERE  code = 'comments:write')
+)
+Permission tables (6)
+
+Write the sql to remove the write permission from the random existing user
+
+-- Filename: migrations/000008_add_write_permission_to_random_user.down.sql
+DELETE FROM users_permissions
+WHERE user_id = (SELECT id FROM users WHERE email = 'john@example.com')
+AND permission_id = (SELECT id FROM permissions WHERE code = 'comments:write');
+
+
+
+
+Permission tables (7)
+
+Perform the migration
+   
+    $ make db/migrations/up
+
+   
+Permission tables (8)
+
+If you ever need to see a list of the permissions for each user as a single rows(currently in the table each user will have as many rows as they have permissions), you should login to PostgreSQL and issue the command found on the next slide.  This will return one row per user in 
+the form:
+
+
+        email       |        permissions         
+-------------------+----------------------------
+ jane@example.com | {comments:read}
+ john@example.com | {comments:read,comments:write}
+
+
+
+Permission tables (8)
+
+SELECT email, array_agg(permissions.code) as permissions
+FROM permissions
+INNER JOIN users_permissions ON users_permissions.permission_id = permissions.id
+INNER JOIN users ON users_permissions.user_id = users.id
+WHERE users.activated = true
+GROUP BY email;
+
+Permission tables (9)
+
+Test Time (2)
+Send our credentials for John Doe (remember John is already activated)
+
+$ BODY='{"email": "john@example.com", "password": "mangotree"}'
+
+$ curl -i -d "$BODY" localhost:4000/v1/tokens/authentication
+
+
+Send a GET request
+
+$ curl -i -H "Authorization: Bearer NBF6XCA7PHASSRDJXJELIWRUNU" localhost:4000/v1/comments
+
+
+Send a POST request
+   $ BODY='{"content":"I like APIs!", "author":"John Doe"}'
+
+   $ curl -i -d "$BODY" -H "Authorization: Bearer NBF6XCA7PHASSRDJXJELIWRUNU"   
+             localhost:4000/v1/comments
+
+
+Test Time (3)
+Create a new user (they will have read permission by default) and perform a GET request
+
+BODY='{"username":"Jasmine Joseph", "email":"jj@ub.edu.bz", 
+       "password": "mangotree"}'
+
+$ curl -i -d "$BODY" localhost:4000/v1/users
+
+$ curl -X PUT -d '{"token": "X6UEP67NBXTMFL2SCQI2KNTCPI"}'         localhost:4000/v1/users/activated
+
+$ BODY='{"email": "jj@ub.edu.bz", "password": "mangotree"}'
+
+$ curl -i -d "$BODY" localhost:4000/v1/tokens/authentication
+
+$ curl -i -H "Authorization: Bearer M6UO63TFFCLJ7B3IKSS37FO7O4" localhost:4000/v1/comments
+
+
+
+Test Time (4)
+Try to perform a POST request. This should fail since Jasmine does not have write permission.
+
+   $ BODY='{"content":"I eat an apple today", "author":"Jasmine Joseph"}'
+
+   $ curl -i -d "$BODY" -H "Authorization: Bearer M6UO63TFFCLJ7B3IKSS37FO7O4"   
+             localhost:4000/v1/comments
+
+
+// Error message
+
+{
+    	"error": "your user account doesn't have the necessary permissions 
+               to access this resource"
+}
+
+Review
+That was quite a lot. We now have authorization completed.  Hopefully this made sense. Remember authorization deals with what the user is allowed to do. Obviously we need to first know who they are(authentication) before we can make the decisions about their restrictions. 
+
+The next important thing we need to do is to allow our API to play nice with JavaScript (JS) meaning allow Cross-Origin Resource Sharing (CORS)
+
+This concept is extremely important, so we will do it piece by piece.
+
+We will start off by discussing the idea of origin and the security considerations associated with it
+
+Next we will write some throwaway code to demonstrate origin.  Once we understand that, we will return to our comments API codebase and update it to support CORS. This unit is relative short and to the point, so it won't take too long.
+
+// Create a new branch named cors-support
+
+CORS (1)
+First thing CORS stand for Cross-Origin Resource Sharing. Remember a resource is just our JSON data.
+
+There is the concept of cross-origin and there is the concept of same-origin. Let's first understand same-origin
+
+If we are comparing two URLs and they have the same scheme (protocol), host (domain) and port, then we say that they share the same origin (everything I discuss should be viewed through the lens of security). For example:
+
+   URL A: https://foo.com/a
+   URL B: http://foo.com/a
+   Same Origin: No. They have different schemes (protocols) http vs https
+
+   URL A: http://foo.com/a
+   URL B: http://www.foo.com/a
+   Same Origin: No again. They have different hosts (domains) foo.com 
+                          vs www.foo.com
+
+CORS (2)
+
+   URL A: http://foo.com/a
+   URL B: http://foo.com:4000/a
+   Same Origin: No. They have different port numbers 80 vs 4000. (Remember 80 
+                                                     is the default for http)
+
+   URL A: http://www.foo.com/a
+   URL B: http://www.foo.com/b
+   Same Origin: Yes. It does not matter that the paths are different (a vs b)
+
+
+   URL A: http://www.foo.com/a?id=7
+   URL B: http://www.foo.com/a
+   Same Origin: Yes again. It does not matter that the query string                           are different (none vs id=7)
+
+AGAIN NOTE: We only care about the scheme, the host/domain, and the port matching.
+
+CORS (3)
+
+IF IT IS NOT SAME-ORIGIN THEN IT IS CROSS-ORIGIN
+
+CORS (4)
+So the bottom line is the web browsers(chrome, firefox, safari, etc.) implement a security mechanism called the same-origin-policy which blocks cross-origin requests BY DEFAULT
+
+This same-origin policy is important because it prevents websites from different origins from accessing each others resources.
+
+An Example:
+
+You login in to Belize bank. You do your transactions (maybe a deposit) and it works. Why? Because you are on Belize bank's origin. So the Belize bank JS code can freely access its own Belize bank API endpoints.
+
+Let's now switch tabs and open an evil website (evil.com).  If evil.com 
+tries to run JS code on belize bank's endpoints, they will be blocked by your browser because evil.com (one origin) is trying to access belizebank.com (different origin) and so the same-origin-policy prevents it 
+
+CORS (5)
+By default the browser allows:
+
+Embeddings (since they are not using JS to read the resource)
+    <img src="https://other-site.com/public-image.jpg">
+
+Sending form data from one origin to a different origin (this is 
+asymmetry in action - I can send data to a different origin BUT 
+I cannot read the response otherwise we violate the rule we discussed
+on the previous slide 
+(NOTE: sending data is still extremely dangerous that's why
+       we protect against CSRF attacks in our frontend code)
+ 
+The BIG takeaway: Everything starts and ends with the browser. It's our API that will decide which origins are allowed to read/access our API responses. If we do not explicitly state this then by default the client's browser blocks our API responses (and no attacker can put their origin on our API's origins-allowed list). The browser is the security gateway. When a response comes in, it checks to see if the client is allowed to read the response, and if they are not then response is rejected.
+
+CORS (6)
+ This means that the only way to compromise CORS is to compromise the
+ browser itself (if the browser has security flaws, the hacker might be
+                 able to exploit one of these vulnerabilities to
+                 change the CORS header so that it can trick the browser
+                 into reading the response)
+
+DATA FLOW
+=========
+evil.com → browser → network → belizebank.com
+evil.com ← browser ← network ← belizebank.com
+
+The browser (the security gatekeeper) checks CORS and blocks/allows JavaScript access.
+
+NOTE: JS is nowhere in this data flow picture. When you use JS to 
+      make requests, you are actually asking the browser to execute
+      the request on your behalf, hence we  can't bypass CORS at the JS level
+
+
+CORS (7)
+Let's create a throw-away program to see CORS in action. Since you folks will be writing a lot of JS code you will encounter CORS and the same-origin policy issue.  You now know what it is, let's see what the actual error looks like. 
+
+Let's create a new directory to create our CORS experimentation code
+
+$ mkdir -p cmd/examples/cors/basic
+
+   $ touch cmd/examples/cors/basic/main.go
+
+We will write a very basic program that uses the fetch() JS API to
+access our healthcheck endpoint (no permission needed). Do not concern yourself too much about the JS code. It is meant to illustrate CORS, not teach your JavaScript. (If you're aiming to be a competent web developer, mastering JavaScript is a must, AI notwithstanding!)
+
+
+CORS (8)
+// Filename: cmd/examples/cors/basic/main.go
+package main
+
+import (
+    "flag"
+    "log"
+    "net/http"
+)
+// create a simple HTML page with some JS added. Obviously in a professional 
+// setting, we would have the JS code in a script file
+const html = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+</head>
+
+
+// Cont'd on next slice
+
+CORS (8)
+// Filename: cmd/examples/cors/basic/main.go
+. . .
+<body>
+    <h1>Appletree CORS</h1>
+    <div id="output"></div>
+    <script>
+         document.addEventListener('DOMContentLoaded', function() {
+         fetch("http://localhost:4000/v1/healthcheck")
+         .then(function (response) {
+                         response.text().then(function (text) {
+                         document.getElementById("output").innerHTML = text;
+                    });
+                },
+function(err) {
+                    document.getElementById("output").innerHTML = err;
+                }
+            );
+        });
+  </script>
+
+
+CORS (9)
+// Filename: cmd/examples/cors/basic/main.go
+. . .
+</body>
+</html>`
+
+// A very simple HTTP server
+func main() {
+    addr := flag.String("addr", ":9000", "Server address")
+    flag.Parse()
+
+    log.Printf("starting server on %s", *addr)
+    err := http.ListenAndServe(*addr, 
+           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+              w.Write([]byte(html))
+       }))
+    log.Fatal(err)
+}
+
+
+
+Test Time (1)
+Start our experimental server (port 9000)
+
+$ go run ./cmd/examples/cors/basic
+
+Open a new terminal and start our comments server which will serve the healthcheck endpoint (port 4000)
+
+$ make run/api
+
+Let's open a browser and navigate to http://localhost:9000
+
+Since the origins are different (different ports) the same-origin policy
+should do its job and prevent the response from being read. Let's check.
+
+Firefox Output (1)
+
+Firefox Dev Tools (2)
+
+Firefox Dev Tools (3)
+Go to the 'Network' tab then refresh the page
+
+CORS Review
+So we now see CORS in action. What we need to do now is write some code to specify which origins can read our API responses. You guessed it. We will add some middleware.
+
+
+WARNING: CORS/Same-Origin Policy is a browser-only concept. 
+It does NOT apply to tools like curl as you know from experience since we have been using curl to send and receive HTTP requests and responses from the beginning of the semester. That is why we stressed security + permissions so much in our API design
+
+
+
+Implement CORS (1)
+// Filename: cmd/api/middleware.go
+. . .
+// SCENARIO #1: Let's assume our API is a public API. Anyone can use it once they
+// signup. So for the clients' browsers to be able to read our API responses, we
+// need to set the Access-Control-Allow-Origin header to everyone 
+// (using the * operator). Notice we are back to returning 'http.Handler'
+// Also notice that this middleware sets the header on the response object (w). We 
+// set the response header early in the middleware chain to enable our
+// response to be accepted by the client's browser
+
+func (a *applicationDependencies) enableCORS (next http.Handler) http.Handler {                             
+   return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("Access-Control-Allow-Origin", "*")
+
+        next.ServeHTTP(w, r)
+    })
+}
+
+
+
+Update routes (1)
+// Filename: cmd/api/routes.go
+
+// Set the CORs middleware early in the middleware chain to enable our
+// response to be accepted by the client's browser
+
+
+func (a *applicationDependencies) routes()  http.Handler {
+  . . .
+   return a.recoverPanic(a.enableCORS(a.rateLimit(a.authenticate(router))))
+  . . .
+}
+
+
+Test Time Again (1)
+Restart our experimental server (port 9000)
+
+$ go run ./cmd/examples/cors/basic
+
+Open a new terminal and restart our comments server which will serve the healthcheck endpoint (port 4000)
+
+$ make run/api
+
+Let's open a browser and navigate to http://localhost:9000
+
+The browser will inspect the response header and notice that all are welcome to read our API response (*), so it relaxes the same-origin policy
+and allows the response to be read
+
+Firefox Output Again (1)
+
+Firefox Dev Tools Again (2)
+Go to the 'Requests' tab to the far-right while you remain on the 'Console' tab.
+
+Firefox Dev Tools Again (3)
+Go to the 'Network' tab then refresh the page
+
+Restricting CORS (1)
+Our CORS middleware works well for a Public-Facing API, but would be devastating for an internal/private API like that of Belize bank. So we need to add some restrictions to our 'Access-Control-Allow-Origin' header
+
+Let's proceed to only allowing trusted origins
+
+If you only want to specify a single trusted origin, then you can hard code it like  below for example. However, I want to show you how we can make it configurable incase we want to allow multiple trusted origins. Note: We can only specify one origin in the access control header.
+
+
+
+Access-Control-Allow-Origin: https://www.belizebank.com
+
+Restricting CORS (2)
+We will set the trusted origins via command line flags
+
+In our middleware, we will check if the client (origin)
+that is sending the request is a trusted origin. If they are 
+in our trusted-origin list, then we will set the Access-Control-Allow-Origin to their origin (meaning they will be allowed to access our response)
+
+
+Implement CORS (2)
+// Filename: cmd/api/main.go
+package main
+
+import (
+   . . .
+    "strings"
+   . . .
+)
+
+type config struct {
+   . . .
+  smtp struct {
+        . . .
+    }
+  cors struct {
+        trustedOrigins []string
+    }
+}
+. . .
+// Cont'd on next slide
+
+Implement CORS (3)
+// Filename: cmd/api/main.go
+. . .
+func main() {
+    . . .
+// We will build a custom command-line flag.  This flag will allow us to access 
+// space-separated origins. We will then put those origins in our slice. Again not // something we can do with the flag functions that we have seen so far. 
+// strings.Fields() splits string (origins) on spaces
+   flag.Func("cors-trusted-origins", "Trusted CORS origins (space separated)",
+              func(val string) error {
+                   settings.cors.trustedOrigins = strings.Fields(val)
+                   return nil
+              })
+   flag.Parse()
+ . . . 
+
+Implement CORS (4)
+// Filename: cmd/api/middleware.go
+. . .
+func (a *applicationDependencies) enableCORS (next http.Handler) http.Handler {                             
+   return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("Access-Control-Allow-Origin", "*") // delete this line
+
+        // This header MUST be added to the response object or we defeat the whole
+        // point of CORS. Why? Browsers want to be fast, so they cache stuff. If
+        // on one response we say that  appletree.com is a trusted origin, the 
+        // browser is tempted to cache this, so if later a response comes
+        // in from a different origin (evil.com), the browser will be tempted
+        // to look in its cache and do what it did for the last response that
+        // came in - allow it which would be bad and send the same response. 
+        // such as maybe display your account balance. We want to tell the browser
+        // that the trusted origins might change so don't rely on the cache
+        w.Header().Add("Vary", "Origin")
+        // Let's check the request origin to see if it's in the trusted list
+        origin := r.Header.Get("Origin")
+
+// Cont'd on next slide
+
+Implement CORS (5)
+// Filename: cmd/api/middleware.go
+. . .
+// Once we have a origin from the request header we need need to check
+ if origin != "" {
+    for i := range a.config.cors.trustedOrigins {
+        if origin == a.config.cors.trustedOrigins[i] {
+           w.Header().Set("Access-Control-Allow-Origin", origin)                                          
+           break
+        }
+   }
+}
+
+ next.ServeHTTP(w, r)
+ })
+}
+
+
+
+
+Testing (1)
+Add the trusted origins as flags (in the makefile)
+
+
+Testing (2)
+.PHONY: run/api
+run/api:
+   @echo  'Running application…'
+   @go run ./cmd/api \
+   -port=4000 \
+   -env=development \
+   -db-dsn=${COMMENTS_DB_DSN} \
+   -smtp-host=${SMTP_HOST} \
+   -smtp-port=${SMTP_PORT} \
+   -smtp-username=${SMTP_USERNAME} \
+   -smtp-password=${SMTP_PASSWORD} \
+   -smtp-sender=${SMTP_SENDER} \
+   -limiter-rps=2 \
+   -limiter-burst=5 \
+   -limiter-enabled=false \
+   -cors-trusted-origins="http://localhost:9000 http://localhost:9001"
+
+
+Testing (3)
+This was what my hidden .env file looks like for your information
+
+
+export COMMENTS_DB_DSN=postgres://comments:fishsticks@localhost/comments?sslmode=disable
+export SMTP_HOST=sandbox.smtp.mailtrap.io
+export SMTP_PORT=25
+export SMTP_USERNAME=8400fd0b89d6ef
+export SMTP_PASSWORD=66a00bb7e30247
+export SMTP_SENDER='Comments Community <no-reply@commentscommunity.dalwinlewis.net>'
+
+
+
+
+Testing (4)
+Restart our experimental server (port 9000)
+
+$ go run ./cmd/examples/cors/basic
+
+Open a new terminal and restart our comments server which will serve the healthcheck endpoint (port 4000)
+
+$ make run/api
+
+Let's open a browser and navigate to http://localhost:9000
+
+The browser will inspect the response header and notice that its origin (http://localhost:9000) is a trusted origin so it allows the response that we send to be accessed/read.
+
+Testing (5)
+Change the port for the basic server to 9001 then restart it (now port 9001)
+
+$ go run ./cmd/examples/cors/basic
+
+
+Let's open a browser and navigate to http://localhost:9001
+
+The browser will inspect the response header and notice that its origin (http://localhost:9001) is a trusted origin so it allows the response that we send to be accessed/read.
+
+Testing (6)
+Change the port for the basic server to 9002 then restart it (now port 9002)
+
+$ go run ./cmd/examples/cors/basic
+
+
+Let's open a browser and navigate to http://localhost:9002
+
+The browser will inspect the response header and notice that it does not have a Access-Control-Allow-Origin header set, so it prevent the response from being read/accessed
+
+Preflight CORS Request (1)
+We previously discussed cross-origin request. However, there are
+two types of cross-origin requests (simple - the one we just discussed and preflight CORS requests)
+
+2. If
+   (a) The request HTTP method is from the list {HEAD, GET, POST}
+       AND
+(b) The request headers set come from the list below
+    {Accept, Accept-Language, Content-Language, Content-Type} or
+    are all forbidden headers (see link below) https://developer.mozilla.org/en-US/docs/Glossary/Forbidden_header_name
+    AND
+(c.) If the Content-Type is set it's value is from the list below:
+{application/x-www-form-urlencoded, multipart/form-data, text/plain}
+
+  Then we say that is is a simple cross-origin request.
+
+Preflight CORS Request (2)
+NOTE: Forbidden request headers can never be set by us the programmer. For example the Origin header tells us where the request is coming from. If we were allowed to set this with JS, we could spoof cross-origin requests.  (evil.com set's its Origin to read: belizebank.com, so the Belize bank API will set the Access-Control-Allow-Origin header in the response object.
+
+
+OKAY, let's keep going: If the request is not a simple cross-origin request, the browser will send a request (preflight request) before the actual request that we want to send. It does this to check if our actual request is safe to send by asking the API server if it accepts certain headers.
+
+Let's demonstrate this using our simple API
+
+NOTE: Whenever you are sending custom headers in your request, that
+should be a hint that it is a Preflight CORS request
+
+Preflight CORS Request (3)
+Let's create a throw-away program to see Preflight CORS in action. 
+
+Let's create a new directory to create our Preflight CORS experimentation code
+
+$ mkdir -p cmd/examples/cors/preflight
+
+   $ touch cmd/examples/cors/preflight/main.go
+
+We will write a program that uses the fetch() JS API to
+access our authentication endpoint (permission needed). This means we need to provide our credentials. This means that we will provide a 'custom header' since HTTP does not inherently know about our Authentication header as a result, this will trigger a Preflight CORS request
+
+
+
+// Create a new branch named preflight-cors-support
+
+// Filename: cmd/examples/cors/preflight/main.go
+package main
+
+import (
+    "flag"
+    "log"
+    "net/http"
+)
+// We will access the POST /v1/tokens/authentication endpoint
+const html = `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+</head>
+
+
+// Cont'd on next slice
+Preflight CORS Request (4)
+
+// Filename: cmd/examples/cors/preflight/main.go
+. . .
+<body>
+    <h1>Appletree Preflight CORS</h1>
+    <div id="output"></div>
+    <script>
+         document.addEventListener('DOMContentLoaded', function() {
+         fetch("http://localhost:4000/v1/tokens/authentication", {
+           method: "POST",
+           headers: {
+                    'Content-Type': 'application/json'
+                    },
+           body: JSON.stringify({
+                    email: 'john@example.com',
+                    password: 'mangotree'
+                 })
+           }).then( function(response) {
+
+Preflight CORS Request (5)
+
+// Filename: cmd/examples/cors/preflight/main.go
+. . .
+         .then(function (response) {
+               response.text().then(function (text) {
+                  document.getElementById("output").innerHTML = text;
+               });
+             },
+             function(err) {
+               document.getElementById("output").innerHTML = err;
+             }
+          );
+       });
+  </script>
+</body>
+</html>`
+
+/ A very simple HTTP server
+func main() {
+    
+// Cont'd on next slide
+Preflight CORS Request (6)
+
+// Filename: cmd/examples/cors/basic/main.go
+. . .
+func main() {
+    addr := flag.String("addr", ":9000", "Server address")
+    flag.Parse()
+
+    log.Printf("starting server on %s", *addr)
+    err := http.ListenAndServe(*addr, 
+           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+              w.Write([]byte(html))
+       }))
+    log.Fatal(err)
+}
+
+
+Preflight CORS Request (7)
+
+Test Time (1)
+Start our experimental server (port 9000)
+
+$ go run ./cmd/examples/cors/preflight
+
+Open a new terminal and start our comments server which will serve the authentication endpoint (port 4000). From the last lesson, our server
+currently allows http://localhost:9000 and  http://localhost:9001 as trusted CORS origins
+
+
+$ make run/api
+
+Let's open a browser and navigate to http://localhost:9000
+
+Note that we get a 'Content-Type' error - We are using application/json but this is not allowed as a value for 'Content-Type' for a simple cross origin CORS request. Refer to the list I discussed in hte previous slides
+
+Firefox Output (1)
+
+Firefox Dev Tools (2)
+Go to the 'Network' tab then refresh the page
+
+Firefox Dev Tools (3)
+Let's inspect the Preflight Request header that is blocked (OPTIONS)
+
+Firefox Dev Tools (4)
+Let's inspect the Preflight Request header that is blocked (OPTIONS). I have highlighted the ones we care about
+
+Firefox Dev Tools (5)
+The Origin header, as you know, tells our API where the preflight request is coming from
+
+The Access-Control-Request-Method header tells our API which 
+HTTP method the real request will use (POST in our case)
+
+The Access-Control-Request-Header header tells our API which 
+HTTP header the real request will use (content-type in our case, which is using application/json)
+
+NOTE: The Access-Control-Request-Header header will ONLY list those headers that are not 'CORS-safe' or forbidden (see the list I provided in the previous slides, content-type in our case, which is using application/json which is not allowed for simple cross origin requests). If there are no such headers then the Access-Control-Request-Header header will not be shown.
+
+Firefox Dev Tools (6)
+A preflight CORS request will ALWAYS have:
+
+    (1) an HTTP OPTIONS method
+
+    (2) An Origin header
+
+    (3) An Access-Control-Request-Method header  
+
+If the request has an OPTIONS method and a Access-Control-Request-Method header defined, the request is a preflight CORS request
+
+What our code will do is to first check if it is a preflight CORS request, and if it is then we will send back a response stating whether the real request can be sent. Let's head back to our middleware file and update our CORS middleware to support preflight CORS requests
+
+Firefox Dev Tools (7)
+We will set the following response headers for the browser to reference. If after comparing our allowed values with those of the real request that it wants to send, it will either send the request or block it from being sent
+
+- Access-Control-Allow-Origin (the trusted origins). 
+
+Access-Control-Allow-Methods (which methods the real request can use in addition to {HEAD, GET, POST}). Our API will allow {OPTIONS, PUT, PATCH, DELETE}
+
+Access-Control-Allow-Headers (which headers can be included in the real request in addition to the ones allowed by default {Accept, Accept-Language, Content-Language, Content-Type} and Forbidden Headers (set by browser)
+   
+
+
+Implement Preflight CORS (1)
+// Filename: cmd/api/middleware.go
+. . .
+func (a *applicationDependencies) enableCORS (next http.Handler) http.Handler {                             
+   return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+        w.Header().Add("Vary", "Origin")
+       // The request method can vary so don't rely on cache
+       w.Header().Add("Vary", "Access-Control-Request-Method")
+       origin := r.Header.Get("Origin")
+
+       if origin != "" {
+         for i := range a.config.cors.trustedOrigins {
+              if origin == a.config.cors.trustedOrigins[i] {
+                   w.Header().Set("Access-Control-Allow-Origin", origin)  
+                   // check if it is a Preflight CORS request
+                     if r.Method == http.MethodOptions && 
+                        r.Header.Get("Access-Control-Request-Method") != "" {
+          
+// Cont'd on next slide
+
+// Filename: cmd/api/middleware.go
+. . .  
+        if r.Method == http.MethodOptions && 
+           r.Header.Get("Access-Control-Request-Method") != "" {
+              w.Header().Set("Access-Control-Allow-Methods",
+                             "OPTIONS, PUT, PATCH, DELETE")
+              w.Header().Set("Access-Control-Allow-Headers",
+                             "Authorization, Content-Type")
+        
+              // we need to send a 200 OK status. Also since there
+              // is no need to continue the middleware chain we
+              // we leave  - remember it is not a real 'comments' request but
+              // only a preflight CORS request 
+              w.WriteHeader(http.StatusOK)
+              return
+          }
+
+// Cont'd on next slide
+Implement Preflight CORS (2)
+
+// Filename: cmd/api/middleware.go
+. . .  
+             
+                       return
+                    }
+
+                    break
+                }
+            }
+        }
+
+        next.ServeHTTP(w, r)
+    })
+}
+
+Implement Preflight CORS (3)
+
+Test Time (1)
+Start our experimental server (port 9000)
+
+$ go run ./cmd/examples/cors/preflight
+
+Open a new terminal and restart our comments server which will serve the authentication endpoint (port 4000). From the last lesson, our server
+currently allows http://localhost:9000 and  http://localhost:9001 as trusted CORS origins
+
+$ make run/api
+
+Let's open a browser and navigate to http://localhost:9000
+
+We should now see the token returned to us since our API now handles Preflight CORS requests. And also since our API now accepts Authorization headers, we can send our Bearer Tokens later on from our HTML/JS code
+
+Firefox Output (1)
+
+Firefox Dev Tools (2)
+Go to the 'Network' tab then refresh the page
+
+Firefox Dev Tools (3)
+Let's inspect the Preflight Response header (OPTIONS)
+
+Review
+And with that we come to the end of our CORS unit and the end of our API building exercise.  
+
+As you can clearly see there is quite a lot that goes into building a professional and secure web API and there is still quite a lot that we can add to it.
+
+There are a few OPTIONAL sections that I will add for completeness. You are free to implement them if you have some free time. Those topics include:
+
+adding metrics/statistics
+configuring our DB connection pool
+deployment of our API.
+
+React
+I hope you learned quite a bit about building web APIs and that even if you forget Golang syntax, you will remember the key components of a professional and secure API.
+
+
+Web security goes hand in hand with being a competent web developer. If you want to work for outside companies, I advise you to self-study web security ASAP. 
+
+Metrics
+We will now look at how to keep statistics about our API.

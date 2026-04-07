@@ -1,0 +1,81 @@
+# Example curl commands for testing all vehicle CRUD endpoints
+# Assumes API is running at http://localhost:4000
+docker compose down
+docker rm -f codespaces-postgres
+docker compose up -d
+# Create a vehicle (POST)
+curl -X POST http://localhost:4000/v1/vehicles \
+  -H "Content-Type: application/json" \
+  -d '{
+    "vin": "1HGCM82633A004319",
+    "make": "Honda",
+    "model": "Civic",
+    "year": 2020,
+    "category": "Sedan",
+    "daily_rate": 49,
+    "mileage": 10000,
+    "fuel_capacity": 50,
+    "status": "available"
+  }'
+
+# List all vehicles (GET)
+curl http://localhost:4000/v1/vehicles
+
+# Get a vehicle by ID (GET)
+curl http://localhost:4000/v1/vehicles/7
+
+# Update a vehicle completely (PUT)
+curl -X PUT http://localhost:4000/v1/vehicles/7 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "vin": "1KGCM82633A004352",
+    "make": "Honda",
+    "model": "Accord",
+    "year": 2021,
+    "category": "Sedan",
+    "daily_rate": 59.99,
+    "mileage": 12000,
+    "fuel_capacity": 50,
+    "status": "rented"
+  }'
+
+# Partially update a vehicle (PATCH)
+curl -X PATCH http://localhost:4000/v1/vehicles/2 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "status": "maintenance",
+    "mileage": 12500
+  }'
+
+# Delete a vehicle (DELETE)
+curl -X DELETE http://localhost:4000/v1/vehicles/7
+
+# If you use environment variables for host/port, you can source them from .envrc:
+# Example .envrc:
+# export API_HOST=http://localhost:4000
+# Then use:
+# curl "$API_HOST/v1/vehicles"
+
+psql -h localhost -U users -d rentals
+\c rentals
+CREATE ROLE users WITH LOGIN PASSWORD 'tapirhorse';
+  migrate create -seq -ext=.sql -dir=./migrations locations_table
+
+
+curl "http://localhost:4000/v1/vehicles?page=2&page_size=5"
+curl "http://localhost:4000/v1/vehicles?page=2&page_size=10&sort=Mileage&direction=asc"
+curl "http://localhost:4000/v1/vehicles?page=2&page_size=10&sort=make&direction=desc"
+
+ vehicle_id, vin, make, model, year, category, daily_rate, mileage, fuel_capacity
+# ---
+# Test graceful shutdown
+# In a separate terminal, run:
+# kill -SIGINT <PID_OF_API_SERVER>
+# The server should finish handling in-flight requests and exit cleanly.
+# Example: (replace <PID> with actual process id)
+# kill -SIGINT <PID>
+
+for i in {1..20}; do
+  curl -i http://localhost:4000/v1/vehicles
+done
+kill -SIGINT 3565
